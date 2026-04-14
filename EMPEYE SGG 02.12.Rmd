@@ -1,0 +1,1059 @@
+---
+title: "EMPEYE ESTphysio & Loneliness"
+author: "Sara Garza Gonzalez"
+date: "2025-11-10"
+output: html_document
+---
+
+```{r, Set Up}
+
+library(purrr)
+library(tidyr)
+library(dplyr)
+library(stringr)
+library(readr)
+library(readxl)
+library(lme4)
+library(lmerTest)
+library(broom.mixed)
+library(ggeffects)
+library(ggplot2)
+library(emmeans)
+
+options(scipen = 999)
+
+input_folder  <- "/Users/saragarza/Library/CloudStorage/Box-Box/EMPEYE/SaraEMPEYE/EST Edited Final CCC Values—CSVs (Without Extra Output Columns)"
+task4_folder  <- "/Users/saragarza/Library/CloudStorage/Box-Box/EMPEYE/SaraEMPEYE/Task4Only"
+lonely_path   <- "/Users/saragarza/Library/CloudStorage/Box-Box/EMPEYE/SaraEMPEYE/ESTPhysio x Loneliness_gsheet.xlsx"
+
+if (!dir.exists(task4_folder)) dir.create(task4_folder, recursive = TRUE)
+
+# ---------------------------
+# VARIABLES
+# ---------------------------
+
+baseline_vars <- c("IBI1", "ACT1", "SCL1", "CO1", "PEP1")
+task4_keep <- c("PIDN", "PD", "TR", "TSK", "VF", "IMG", "IBI1", "ACT1", "SCL1", "CO1", "PEP1")
+
+# ---------------------------
+# 0) LOAD LONELINESS
+# ---------------------------
+
+loneliness_df <- read_excel(lonely_path) %>%
+  rename_with(trimws)
+
+stopifnot(all(c("PIDN", "UCLA_Total") %in% names(loneliness_df)))
+
+loneliness_df <- loneliness_df %>%
+  mutate(
+    PIDN = as.numeric(PIDN),
+    UCLA_Total = as.numeric(UCLA_Total),
+    UCLA_totC  = UCLA_Total - mean(UCLA_Total, na.rm = TRUE)
+  )
+
+```
+
+```{r, physio cleaning implausible values}
+
+# ---------------------------
+# 1) PHYSIO CLEANING FUNCTION
+# ---------------------------
+
+clean_physio_values <- function(df) {
+  df %>%
+    mutate(
+      across(any_of(c("ACT1", "SCL1", "IBI1", "CO1", "PEP1")), ~ suppressWarnings(as.numeric(.x))),
+
+      ACT1 = ifelse(ACT1 %in% -9, NA, ACT1),
+      SCL1 = ifelse(SCL1 %in% -9, NA, SCL1),
+      IBI1 = ifelse(IBI1 %in% -9, NA, IBI1),
+      CO1  = ifelse(CO1  %in% -9, NA, CO1),
+      PEP1 = ifelse(PEP1 %in% -9, NA, PEP1),
+
+      # broad conservative ranges
+      ACT1 = ifelse(!is.na(ACT1) & (ACT1 < 0 | ACT1 > 100), NA, ACT1),
+      SCL1 = ifelse(!is.na(SCL1) & (SCL1 < 0 | SCL1 > 100), NA, SCL1),
+      IBI1 = ifelse(!is.na(IBI1) & (IBI1 < 300 | IBI1 > 2000), NA, IBI1),
+      CO1  = ifelse(!is.na(CO1)  & (CO1 < 1 | CO1 > 25), NA, CO1),
+      PEP1 = ifelse(!is.na(PEP1) & (PEP1 < 40 | PEP1 > 250), NA, PEP1)
+    )
+}
+
+```
+
+
+```{r, getting baseline file data averages for reactivity measure}
+
+# ---------------------------
+# 2) BASELINE AVERAGES FOR REACTIVITY
+# baseline = TR == 1, TSK == 1, PD 20:30
+# ---------------------------
+
+process_baseline_file <- function(f, vars_to_process) {
+  pidn_val <- str_extract(basename(f), "(?<=PIDN_)[0-9]+") %>% as.numeric()
+
+  df <- read_csv(f, col_types = cols(.default = col_character()), show_col_types = FALSE)
+  names(df) <- trimws(names(df))
+
+  if (!all(c("TR", "TSK", "PD") %in% names(df))) return(tibble())
+
+  df <- df %>%
+    mutate(
+      PIDN = pidn_val,
+      TRn  = suppressWarnings(as.numeric(TR)),
+      TSKn = suppressWarnings(as.numeric(TSK)),
+      PDn  = suppressWarnings(as.numeric(PD))
+    ) %>%
+    clean_physio_values() %>%
+    filter(TRn == 1, TSKn == 1, PDn >= 20, PDn <= 30) %>%
+    select(PIDN, all_of(vars_to_process))
+
+  df
+}
+
+baseline_files <- list.files(input_folder, pattern = "PIDN_.*\\.csv$", full.names = TRUE)
+
+baseline_avg <- map_df(baseline_files, ~process_baseline_file(.x, vars_to_process = baseline_vars)) %>%
+  group_by(PIDN) %>%
+  summarise(
+    across(
+      all_of(baseline_vars),
+      ~ if (all(is.na(.x))) NA_real_ else mean(.x, na.rm = TRUE),
+      .names = "{.col}_bl"
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    IBIr1_bl = -IBI1_bl,
+    PEPr1_bl = -PEP1_bl
+  )
+
+# ---------------------------
+# 3) BASELINE RMSSD PER PIDN
+# baseline = TR == 1, TSK == 1, PD 20:30
+# ---------------------------
+
+process_baseline_rmssd <- function(f) {
+  pidn_val <- str_extract(basename(f), "(?<=PIDN_)[0-9]+") %>% as.numeric()
+
+  df <- read_csv(f, col_types = cols(.default = col_character()), show_col_types = FALSE)
+  names(df) <- trimws(names(df))
+
+  if (!all(c("TR", "TSK", "PD", "IBI1") %in% names(df))) {
+    return(tibble(
+      PIDN = pidn_val,
+      RMSSD_bl = NA_real_,
+      baseline_n = NA_real_,
+      baseline_n_diffs = NA_real_
+    ))
+  }
+
+  df_bl <- df %>%
+    mutate(
+      PIDN = pidn_val,
+      TRn  = suppressWarnings(as.numeric(TR)),
+      TSKn = suppressWarnings(as.numeric(TSK)),
+      PDn  = suppressWarnings(as.numeric(PD))
+    ) %>%
+    clean_physio_values() %>%
+    filter(TRn == 1, TSKn == 1, PDn >= 20, PDn <= 43) %>%
+    arrange(PDn)
+
+  if (sum(!is.na(df_bl$IBI1)) < 4) {
+    return(tibble(
+      PIDN = pidn_val,
+      RMSSD_bl = NA_real_,
+      baseline_n = sum(!is.na(df_bl$IBI1)),
+      baseline_n_diffs = NA_real_
+    ))
+  }
+
+  out <- df_bl %>%
+    mutate(
+      diff_ibi = IBI1 - lag(IBI1),
+      sq_diff  = diff_ibi^2
+    ) %>%
+    summarise(
+      RMSSD_bl = sqrt(mean(sq_diff, na.rm = TRUE)),
+      baseline_n = sum(!is.na(IBI1)),
+      baseline_n_diffs = sum(!is.na(diff_ibi))
+    )
+
+  tibble(
+    PIDN = pidn_val,
+    RMSSD_bl = out$RMSSD_bl,
+    baseline_n = out$baseline_n,
+    baseline_n_diffs = out$baseline_n_diffs
+  )
+}
+
+baseline_rmssd <- map_df(baseline_files, process_baseline_rmssd)
+
+```
+
+```{r, excluding missing physio files and filtering for est task 4}
+
+# ---------------------------
+# 4) EXTRACT TASK 4 ROWS -> ONE FILE PER PIDN
+# ---------------------------
+
+file_list <- list.files(path = input_folder, pattern = "PIDN_.*\\.csv$", full.names = TRUE)
+
+for (file_path in file_list) {
+  pidn <- str_extract(basename(file_path), "(?<=PIDN_)[0-9]+") %>% as.numeric()
+
+  df <- read_csv(file_path, col_types = cols(.default = col_character()), show_col_types = FALSE)
+  names(df) <- trimws(names(df))
+
+  if (!"TR" %in% names(df)) next
+
+  df_task4 <- df %>%
+    mutate(
+      TR_num = suppressWarnings(as.numeric(TR)),
+      PIDN = pidn
+    ) %>%
+    filter(TR_num == 4) %>%
+    select(-TR_num) %>%
+    clean_physio_values()
+
+  if (nrow(df_task4) == 0) next
+
+  keep_cols <- intersect(task4_keep, names(df_task4))
+  df_task4  <- df_task4 %>% select(all_of(keep_cols))
+
+  out_file <- file.path(task4_folder, paste0("Task4_", basename(file_path)))
+  write_csv(df_task4, out_file)
+}
+
+# ---------------------------
+# 5) LOAD ALL TASK4 FILES -> SECOND-BY-SECOND
+# ---------------------------
+
+task4_files <- list.files(task4_folder, pattern = "\\.csv$", full.names = TRUE)
+
+task4_df <- map_df(task4_files, function(f) {
+  pidn <- str_extract(basename(f), "(?<=PIDN_)[0-9]+") %>% as.numeric()
+  df <- read_csv(f, col_types = cols(.default = col_character()), show_col_types = FALSE)
+  names(df) <- trimws(names(df))
+  df$PIDN <- pidn
+  df
+}) %>%
+  mutate(
+    PIDN = as.numeric(PIDN),
+    TR   = suppressWarnings(as.numeric(TR)),
+    TSK  = suppressWarnings(as.numeric(TSK)),
+    VF   = as.character(VF),
+    IMG  = as.character(IMG),
+    PD   = suppressWarnings(as.numeric(PD))
+  ) %>%
+  clean_physio_values()
+
+task4_df <- task4_df %>%
+  left_join(loneliness_df %>% select(PIDN, UCLA_Total, UCLA_totC), by = "PIDN") %>%
+  left_join(baseline_avg, by = "PIDN") %>%
+  left_join(baseline_rmssd, by = "PIDN")
+
+```
+
+```{r, 10 sec physio averages per image per measure per pidn for V vs F}
+
+# ---------------------------
+# 6) OBSERVING WINDOWS ONLY
+# ---------------------------
+
+task4_df2 <- task4_df %>%
+  filter(TR == 4, TSK %in% 1:20, IMG == "1", VF %in% c("0", "1")) %>%
+  arrange(PIDN, TSK, PD)
+
+# ---------------------------
+# 7) STANDARD TRIAL-LEVEL PHYSIO
+# ---------------------------
+
+df_trial <- task4_df2 %>%
+  group_by(PIDN, TSK) %>%
+  summarise(
+    VF = first(VF),
+
+    n_rows = n(),
+    n_sec_ACT1 = sum(!is.na(ACT1)),
+    n_sec_SCL1 = sum(!is.na(SCL1)),
+    n_sec_IBI1 = sum(!is.na(IBI1)),
+    n_sec_CO1  = sum(!is.na(CO1)),
+    n_sec_PEP1 = sum(!is.na(PEP1)),
+
+    ACT1 = ifelse(all(is.na(ACT1)), NA_real_, mean(ACT1, na.rm = TRUE)),
+    SCL1 = ifelse(all(is.na(SCL1)), NA_real_, mean(SCL1, na.rm = TRUE)),
+    IBI1 = ifelse(all(is.na(IBI1)), NA_real_, mean(IBI1, na.rm = TRUE)),
+    CO1  = ifelse(all(is.na(CO1)),  NA_real_, mean(CO1,  na.rm = TRUE)),
+    PEP1 = ifelse(all(is.na(PEP1)), NA_real_, mean(PEP1, na.rm = TRUE)),
+
+    IBIr1 = ifelse(all(is.na(IBI1)), NA_real_, -mean(IBI1, na.rm = TRUE)),
+    PEPr1 = ifelse(all(is.na(PEP1)), NA_real_, -mean(PEP1, na.rm = TRUE)),
+
+    ACT1_bl  = first(ACT1_bl),
+    SCL1_bl  = first(SCL1_bl),
+    IBI1_bl  = first(IBI1_bl),
+    CO1_bl   = first(CO1_bl),
+    PEP1_bl  = first(PEP1_bl),
+    IBIr1_bl = first(IBIr1_bl),
+    PEPr1_bl = first(PEPr1_bl),
+
+    UCLA_totC  = first(UCLA_totC),
+    UCLA_Total = first(UCLA_Total),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    VF_factor = factor(VF, levels = c("0", "1"), labels = c("Feel", "View")),
+    VF_ec = ifelse(VF == "1", 0.5, -0.5),
+
+    SCL_reactivity   = SCL1  - SCL1_bl,
+    ACT_reactivity   = ACT1  - ACT1_bl,
+    CO_reactivity    = CO1   - CO1_bl,
+    IBI1_reactivity  = IBI1  - IBI1_bl,
+    IBIr1_reactivity = IBIr1 - IBIr1_bl,
+    PEP1_reactivity  = PEP1  - PEP1_bl,
+    PEPr1_reactivity = PEPr1 - PEPr1_bl
+  ) %>%
+  mutate(
+    across(
+      any_of(c(
+        "ACT1","SCL1","IBI1","CO1","PEP1","IBIr1","PEPr1",
+        "ACT_reactivity","SCL_reactivity","CO_reactivity",
+        "IBI1_reactivity","IBIr1_reactivity","PEP1_reactivity","PEPr1_reactivity"
+      )),
+    )
+  )
+
+# quick sanity
+df_trial %>%
+  summarise(
+    min_rows = min(n_rows, na.rm = TRUE),
+    mean_rows = mean(n_rows, na.rm = TRUE),
+    max_rows = max(n_rows, na.rm = TRUE)
+  )
+
+# ---------------------------
+# 8) STANDARD MIXED MODELS
+# ---------------------------
+
+m_act <- lmer(
+  ACT_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, ACT_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_scl <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_ibi <- lmer(
+  IBI1_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, IBI1_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_ibir <- lmer(
+  IBIr1_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, IBIr1_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_co <- lmer(
+  CO_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, CO_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_pep <- lmer(
+  PEP1_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, PEP1_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+m_pepr <- lmer(
+  PEPr1_reactivity ~ VF_ec * UCLA_totC + (1 | PIDN),
+  data = df_trial %>%
+    select(PIDN, PEPr1_reactivity, VF_ec, UCLA_totC) %>%
+    na.omit()
+)
+
+summary(m_act)
+summary(m_scl)
+summary(m_ibi)
+summary(m_ibir)
+summary(m_co)
+summary(m_pep)
+summary(m_pepr)
+
+```
+
+```{r, data frames looking at affect ratings following each view/feel image & loneliness}
+
+# ---------------------------
+# 10) AFFECT RATINGS
+# ---------------------------
+
+task4_df3 <- task4_df %>%
+  mutate(
+    PIDN = as.numeric(PIDN),
+    TR   = as.numeric(TR),
+    TSK  = as.numeric(TSK),
+    IMG  = as.character(IMG),
+    VF   = as.character(VF)
+  ) %>%
+  filter(TR == 4, TSK %in% 1:20)
+
+vf_by_trial <- task4_df3 %>%
+  filter(IMG == "1", VF %in% c("0", "1")) %>%
+  group_by(PIDN, TSK) %>%
+  summarise(VF = first(as.numeric(VF)), .groups = "drop")
+
+val_by_trial <- task4_df3 %>%
+  filter(IMG == "3") %>%
+  mutate(VF_num = as.numeric(VF)) %>%
+  filter(VF_num %in% 0:7) %>%
+  group_by(PIDN, TSK) %>%
+  summarise(Val = mean(VF_num, na.rm = TRUE), .groups = "drop")
+
+est_long <- vf_by_trial %>%
+  inner_join(val_by_trial, by = c("PIDN", "TSK")) %>%
+  left_join(loneliness_df %>% select(PIDN, UCLA_Total, UCLA_totC), by = "PIDN") %>%
+  filter(!is.na(Val), VF %in% c(0, 1)) %>%
+  mutate(VF_ec = ifelse(VF == 1, 0.5, -0.5))
+
+est_long %>% summarise(n = n(), n_pidn = n_distinct(PIDN))
+
+val_vf_by_trial <- vf_by_trial %>%
+  inner_join(val_by_trial, by = c("PIDN", "TSK"))
+
+val_vf_by_trial2 <- val_vf_by_trial %>%
+  left_join(loneliness_df %>% select(PIDN, UCLA_totC, UCLA_Total), by = "PIDN")
+
+val_vf_by_trial2$Val_c <- as.numeric(scale(val_vf_by_trial2$Val, center = TRUE, scale = FALSE))
+
+val_vf_by_trial2 <- val_vf_by_trial2 %>%
+  mutate(VF_ec = ifelse(VF == 1, 0.5, -0.5))
+
+```
+
+```{r, integrating data frames for models}
+
+# descriptive valence
+val_vf_by_trial2 %>%
+  group_by(PIDN, VF) %>%
+  summarise(person_mean = mean(Val, na.rm = TRUE), .groups = "drop") %>%
+  mutate(condition = ifelse(VF == 0, "Feel", "View")) %>%
+  group_by(condition) %>%
+  summarise(
+    mean_val = mean(person_mean, na.rm = TRUE),
+    sd_val   = sd(person_mean, na.rm = TRUE),
+    n_pidn   = n_distinct(PIDN),
+    .groups  = "drop"
+  )
+
+wide_val <- val_vf_by_trial2 %>%
+  group_by(PIDN, VF) %>%
+  summarise(person_mean = mean(Val, na.rm = TRUE), .groups = "drop") %>%
+  mutate(condition = ifelse(VF == 0, "Feel", "View")) %>%
+  select(PIDN, condition, person_mean) %>%
+  pivot_wider(names_from = condition, values_from = person_mean) %>%
+  drop_na(Feel, View) %>%
+  mutate(diff_View_minus_Feel = View - Feel) %>%
+  left_join(loneliness_df %>% select(PIDN, UCLA_totC, UCLA_Total), by = "PIDN")
+
+wide_val %>%
+  summarise(
+    mean_diff = mean(diff_View_minus_Feel, na.rm = TRUE),
+    sd_diff   = sd(diff_View_minus_Feel, na.rm = TRUE),
+    n_pidn    = n_distinct(PIDN)
+  )
+
+cor.test(wide_val$diff_View_minus_Feel, wide_val$UCLA_totC)
+
+```
+
+```{r, running mixed effects models}
+
+# valence loneliness interaction using the same kind of model used with activity for view and feel
+
+# ---------------------------
+# 11) JOIN TRIAL PHYSIO TO VALENCE
+# ---------------------------
+
+df_trial_key <- df_trial %>%
+  mutate(
+    PIDN = as.numeric(PIDN),
+    TSK  = as.numeric(TSK)
+  ) %>%
+  select(
+    PIDN, TSK,
+    SCL_reactivity, ACT_reactivity, CO_reactivity,
+    IBI1_reactivity, IBIr1_reactivity,
+    PEP1_reactivity, PEPr1_reactivity
+  )
+
+val_vf_by_trial2 <- val_vf_by_trial2 %>%
+  mutate(
+    PIDN = as.numeric(PIDN),
+    TSK  = as.numeric(TSK)
+  ) %>%
+  left_join(df_trial_key, by = c("PIDN", "TSK")) %>%
+  mutate(
+    across(
+      any_of(c(
+        "SCL_reactivity","ACT_reactivity","CO_reactivity",
+        "IBI1_reactivity","IBIr1_reactivity",
+        "PEP1_reactivity","PEPr1_reactivity"
+      )),
+    )
+  )
+
+m_val_scl_lonely <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+summary(m_val_scl_lonely)
+
+m_val_act_lonely <- lmer(
+  ACT_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, ACT_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+summary(m_val_act_lonely)
+
+m_val_CO_lonely <- lmer(
+  CO_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, CO_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+summary(m_val_CO_lonely)
+
+m_val_ibir_lonely <- lmer(
+  IBIr1_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, IBIr1_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+summary(m_val_ibir_lonely)
+
+m_val_pepr_lonely <- lmer(
+  PEPr1_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, PEPr1_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+summary(m_val_pepr_lonely)
+
+```
+
+```{r, running hrv from ibi}
+
+# ---------------------------
+# 12) RMSSD FROM IBI
+# ---------------------------
+
+df_trial_rmssd <- task4_df2 %>% 
+  group_by(PIDN, TSK) %>% 
+  arrange(PD, .by_group = TRUE) %>% 
+  mutate(
+    # 1. Cleaning: Remove physiological impossibilities (ms)
+    IBI1_clean = ifelse(IBI1 < 300 | IBI1 > 2000, NA, IBI1),
+    diff_ibi = IBI1_clean - lag(IBI1_clean),
+    # 2. Cleaning: Remove artifacts > 500ms jump
+    sq_diff = ifelse(abs(diff_ibi) > 500, NA, diff_ibi^2)
+  ) %>% 
+  summarise(
+    VF = first(VF),
+    n_sec = sum(!is.na(IBI1_clean)),
+    n_diffs = sum(!is.na(sq_diff)),
+    # Calculate RMSSD (only if we have enough data)
+    RMSSD = if_else(n_diffs >= 3, sqrt(mean(sq_diff, na.rm = TRUE)), NA_real_),
+    # Carry over other vars
+    RMSSD_bl = first(RMSSD_bl),
+    baseline_n = first(baseline_n),
+    baseline_n_diffs = first(baseline_n_diffs),
+    UCLA_totC = first(UCLA_totC),
+    UCLA_Total = first(UCLA_Total),
+    .groups = "drop"
+  ) %>% 
+  # 3. Post-processing (The part that was missing!)
+  mutate(
+    RMSSD_reactivity = RMSSD - RMSSD_bl,
+    VF_factor = factor(VF, levels = c("0", "1"), labels = c("Feel", "View")),
+    VF_ec = ifelse(VF == "1", 0.5, -0.5)
+  ) %>% 
+  # 4. Final filter to remove trials with insufficient data
+  filter(n_sec >= 4, n_diffs >= 3, !is.na(RMSSD))
+
+# Now your descriptives check should work:
+cat("\n--- Descriptives by condition ---\n")
+df_trial_rmssd %>% 
+  group_by(VF_factor) %>% 
+  summarise(
+    mean_RMSSD = mean(RMSSD, na.rm = TRUE),
+    sd_RMSSD = sd(RMSSD, na.rm = TRUE),
+    mean_reactivity = mean(RMSSD_reactivity, na.rm = TRUE),
+    n = n(),
+    .groups = "drop"
+  )
+
+rmssd_with_val <- df_trial_rmssd %>%
+  select(PIDN, TSK, RMSSD, RMSSD_reactivity, VF_ec, UCLA_totC) %>%
+  left_join(
+    val_vf_by_trial2 %>%
+      select(PIDN, TSK, Val_c),
+    by = c("PIDN", "TSK")
+  )
+
+m_rmssd_reactivity <- lmer(
+  RMSSD_reactivity ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = rmssd_with_val %>%
+    select(PIDN, RMSSD_reactivity, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+
+m_rmssd_raw <- lmer(
+  RMSSD ~ VF_ec * UCLA_totC * Val_c + (1 | PIDN),
+  data = rmssd_with_val %>%
+    select(PIDN, RMSSD, VF_ec, UCLA_totC, Val_c) %>%
+    na.omit()
+)
+
+cat("\n--- RMSSD reactivity model ---\n")
+print(summary(m_rmssd_reactivity))
+
+cat("\n--- Raw RMSSD model ---\n")
+print(summary(m_rmssd_raw))
+
+# ---------------------------
+# 13) PERSON-LEVEL RMSSD DIFFERENCES
+# ---------------------------
+
+wide_rmssd <- df_trial_rmssd %>%
+  group_by(PIDN, VF_factor) %>%
+  summarise(
+    person_mean_RMSSD = mean(RMSSD, na.rm = TRUE),
+    person_mean_RMSSD_reactivity = mean(RMSSD_reactivity, na.rm = TRUE),
+    UCLA_totC = first(UCLA_totC),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = VF_factor,
+    values_from = c(person_mean_RMSSD, person_mean_RMSSD_reactivity)
+  ) %>%
+  mutate(
+    diff_raw = person_mean_RMSSD_Feel - person_mean_RMSSD_View,
+    diff_reactivity = person_mean_RMSSD_reactivity_Feel - person_mean_RMSSD_reactivity_View
+  )
+
+cat("\n--- Person-level RMSSD difference summaries ---\n")
+print(
+  wide_rmssd %>%
+    summarise(
+      mean_diff_raw = mean(diff_raw, na.rm = TRUE),
+      sd_diff_raw = sd(diff_raw, na.rm = TRUE),
+      mean_diff_reactivity = mean(diff_reactivity, na.rm = TRUE),
+      sd_diff_reactivity = sd(diff_reactivity, na.rm = TRUE),
+      n_pidn = n()
+    )
+)
+
+cat("\n--- Correlation: raw Feel-View difference with loneliness ---\n")
+print(cor.test(wide_rmssd$diff_raw, wide_rmssd$UCLA_totC))
+
+cat("\n--- Correlation: reactivity Feel-View difference with loneliness ---\n")
+print(cor.test(wide_rmssd$diff_reactivity, wide_rmssd$UCLA_totC))
+
+```
+```{r, simple slope analyses for siginificant interactions}
+
+#loneliness x valence on SCL
+u_mean <- mean(val_vf_by_trial2$UCLA_totC, na.rm = TRUE)
+u_sd   <- sd(val_vf_by_trial2$UCLA_totC, na.rm = TRUE)
+
+scl_lon_slopes <- emtrends(
+  m_val_scl_lonely,
+  specs = ~ UCLA_totC,
+  var = "Val_c",
+  pbkrtest.limit = 3533,
+  at = list(UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd))
+)
+
+summary(scl_lon_slopes, infer = c(TRUE, TRUE))
+
+#valence x loneliness on SCL
+v_mean <- mean(val_vf_by_trial2$Val_c, na.rm = TRUE)
+v_sd   <- sd(val_vf_by_trial2$Val_c, na.rm = TRUE)
+
+scl_val_slopes <- emtrends(
+  m_val_scl_lonely,
+  specs = ~ Val_c,
+  var = "UCLA_totC",
+  pbkrtest.limit = 3533,
+  at = list(Val_c = c(v_mean - v_sd, v_mean, v_mean + v_sd))
+)
+
+summary(scl_val_slopes, infer = c(TRUE, TRUE))
+
+#loneliness x valence x condition on CO
+co_3way_slopes <- emtrends(
+  m_val_CO_lonely,
+  specs = ~ UCLA_totC * Val_c,
+  var = "VF_ec",
+  pbkrtest.limit = 3613,
+  at = list(
+    UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd),
+    Val_c = c(v_mean - v_sd, v_mean, v_mean + v_sd)
+  )
+)
+
+summary(co_3way_slopes)
+
+#loneliness x valence x condition on ACT
+act_3way_slopes <- emtrends(
+  m_val_act_lonely,
+  specs = ~ UCLA_totC * Val_c,
+  var = "VF_ec",
+  pbkrtest.limit = 3613,
+  at = list(
+    UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd),
+    Val_c = c(v_mean - v_sd, v_mean, v_mean + v_sd)
+  )
+)
+
+summary(act_3way_slopes)
+
+```
+```{r, plots for significant results}
+
+# ---------------------------
+# SET VALUES USED FOR SIMPLE SLOPES / PLOTS
+# ---------------------------
+
+u_mean <- mean(val_vf_by_trial2$UCLA_totC, na.rm = TRUE)
+u_sd   <- sd(val_vf_by_trial2$UCLA_totC, na.rm = TRUE)
+
+v_mean <- mean(val_vf_by_trial2$Val_c, na.rm = TRUE)
+v_sd   <- sd(val_vf_by_trial2$Val_c, na.rm = TRUE)
+
+u_vals <- c(u_mean - u_sd, u_mean, u_mean + u_sd)
+v_vals <- c(v_mean - v_sd, v_mean, v_mean + v_sd)
+
+u_labs <- c("Low loneliness", "Mean loneliness", "High loneliness")
+v_labs <- c("Negative valence", "Mean valence", "Positive valence")
+
+# helper so labels do not break if ggpredict returns slightly different text
+relabel_in_order <- function(x, new_labels) {
+  vals <- unique(as.character(x))
+  factor(x, levels = vals, labels = new_labels[seq_along(vals)])
+}
+
+# ---------------------------
+# 1) SCL PLOT
+# loneliness x valence on SCL
+# ---------------------------
+
+pred_scl <- ggpredict(
+  m_val_scl_lonely,
+  terms = c(
+    sprintf("Val_c [%.2f,%.2f,%.2f]", v_vals[1], v_vals[2], v_vals[3]),
+    sprintf("UCLA_totC [%.4f,%.4f,%.4f]", u_vals[1], u_vals[2], u_vals[3])
+  )
+)
+
+pred_scl <- as.data.frame(pred_scl) %>%
+  mutate(
+    x = as.numeric(x),
+    group = relabel_in_order(group, u_labs)
+  )
+
+p_scl <- ggplot(pred_scl, aes(x = x, y = predicted, color = group, fill = group)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.15, color = NA) +
+  theme_classic(base_size = 14) +
+  labs(
+    x = "Valence (Negative to Positive)",
+    y = "Skin conductance reactivity",
+    color = "Loneliness",
+    fill = "Loneliness",
+    title = "Loneliness moderates the relationship between valence and \nskin conductance"
+  ) +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(face = "bold", size = 16)
+  )
+
+print(p_scl)
+
+# optional check
+unique(pred_scl$group)
+sum(is.na(pred_scl$group))
+
+
+# ---------------------------
+# 2) ACT PLOT
+# loneliness x valence x condition on ACT
+# ---------------------------
+
+pred_act <- ggpredict(
+  m_val_act_lonely,
+  terms = c(
+    "VF_ec [-0.5,0.5]",
+    sprintf("UCLA_totC [%.4f,%.4f,%.4f]", u_vals[1], u_vals[2], u_vals[3]),
+    sprintf("Val_c [%.2f,%.2f,%.2f]", v_vals[1], v_vals[2], v_vals[3])
+  )
+)
+
+pred_act <- as.data.frame(pred_act) %>%
+  mutate(
+    x = relabel_in_order(x, c("Feel", "View")),
+    group = relabel_in_order(group, u_labs),
+    facet = relabel_in_order(facet, v_labs)
+  )
+
+p_act <- ggplot(pred_act, aes(x = x, y = predicted, group = group, color = group)) +
+  geom_line(aes(linetype = group), linewidth = 1) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.08) +
+  facet_wrap(~facet) +
+  theme_classic(base_size = 14) +
+  labs(
+    x = "Condition",
+    y = "Somatic activity reactivity",
+    color = "Loneliness",
+    linetype = "Loneliness",
+    title = "Condition effects on somatic activity vary by loneliness \nand valence"
+  ) +
+  theme(
+    legend.position = "top",
+    plot.title = element_text(face = "bold", size = 16)
+  )
+
+print(p_act)
+
+# optional checks
+unique(pred_act$x)
+unique(pred_act$group)
+unique(pred_act$facet)
+sum(is.na(pred_act$x))
+sum(is.na(pred_act$group))
+sum(is.na(pred_act$facet))
+
+```
+```{r, folding ratings}
+
+# fold ratings: 4 --> 0
+#neutral = 0, both more negative and more positive is higher (intensity of affect, pos or neg)
+
+val_vf_by_trial2 <- val_vf_by_trial2 %>%
+  mutate(Int = abs(Val - 4.5))
+
+val_vf_by_trial2$Int_c<- val_vf_by_trial2$Int - mean(val_vf_by_trial2$Int, na.rm = TRUE)
+
+
+m_val_scl_lonely_int <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c) %>%
+    na.omit()
+)
+summary(m_val_scl_lonely_int)
+
+m_val_act_lonely_int <- lmer(
+  ACT_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, ACT_reactivity, VF_ec, UCLA_totC, Val_c, Int_c) %>%
+    na.omit()
+)
+summary(m_val_act_lonely_int)
+
+m_val_ibir_lonely_int <- lmer(
+  IBIr1_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, IBIr1_reactivity, VF_ec, UCLA_totC, Val_c, Int_c) %>%
+    na.omit()
+)
+summary(m_val_ibir_lonely_int)
+
+m_val_pepr_lonely_int <- lmer(
+  PEPr1_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, PEPr1_reactivity, VF_ec, UCLA_totC, Val_c, Int_c) %>%
+    na.omit()
+)
+summary(m_val_pepr_lonely_int)
+
+```
+```{r, NASA effort ratings}
+
+# NASA effort ratings --> scl & loneliness
+RPP_Participant_Response_Tracker <- read_csv("~/Library/CloudStorage/Box-Box/EMPEYE/SaraEMPEYE/RPP Participant Response Tracker.csv")
+
+RPP_tracker <- RPP_Participant_Response_Tracker %>%
+  select(PIDN, MenDemR, WrkPerR, AnoyR, SucAccR, MenDem, WrkPer, Anoy, SucAcc)
+
+val_vf_by_trial2 <- val_vf_by_trial2 %>%
+  left_join(RPP_tracker, by = "PIDN")
+
+vars_to_center <- c("MenDemR", "WrkPerR", "AnoyR", "SucAccR",
+                    "MenDem", "WrkPer", "Anoy", "SucAcc")
+
+val_vf_by_trial2 <- val_vf_by_trial2 %>%
+  mutate(
+    across(all_of(vars_to_center),
+           ~ as.numeric(scale(.x, scale = FALSE)),
+           .names = "{.col}_c")
+  )
+
+menr_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * MenDemR_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, MenDemR_c) %>%
+    na.omit()
+)
+summary(menr_mod)
+
+wrkr_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * WrkPerR_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, WrkPerR_c) %>%
+    na.omit()
+)
+summary(wrkr_mod)
+
+anoyr_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * AnoyR_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, AnoyR_c) %>%
+    na.omit()
+)
+summary(anoyr_mod)
+
+sucr_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * SucAccR_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, SucAccR_c) %>%
+    na.omit()
+)
+summary(sucr_mod)
+
+menb_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * MenDem_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, MenDem_c) %>%
+    na.omit()
+)
+summary(menb_mod)
+
+wrkb_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * WrkPer_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, WrkPer_c) %>%
+    na.omit()
+)
+summary(wrkb_mod)
+
+anoyb_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * Anoy_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, Anoy_c) %>%
+    na.omit()
+)
+summary(anoyb_mod)
+
+sucb_mod <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Val_c * Int_c * SucAcc_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Val_c, Int_c, SucAcc_c) %>%
+    na.omit()
+)
+summary(sucb_mod)
+
+```
+
+```{r, simple slopes for significant NASA interactions}
+
+#loneliness x valence x intensity x annoyance on SCL for feel
+i_mean <- mean(val_vf_by_trial2$Int_c, na.rm = TRUE)
+i_sd   <- sd(val_vf_by_trial2$Int_c, na.rm = TRUE)
+
+ab_mean <- mean(val_vf_by_trial2$Anoy_c, na.rm = TRUE)
+ab_sd   <- sd(val_vf_by_trial2$Anoy_c, na.rm = TRUE)
+
+scl_4way_slopes_anoyb <- emtrends(
+  anoyb_mod,
+  specs = ~ UCLA_totC * Val_c * Int_c * Anoy_c,
+  var = "VF_ec",
+  pbkrtest.limit = 3613,
+  at = list(
+    UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd),
+    Val_c = c(v_mean - v_sd, v_mean, v_mean + v_sd),
+    Int_c = c(i_mean - i_sd, i_mean, i_mean + i_sd),
+    Anoyb_c = c(ab_mean - ab_sd, ab_mean, ab_mean + ab_sd)
+  )
+)
+
+summary(scl_4way_slopes_anoyb, infer = c(TRUE, TRUE))
+
+#3 way interaction only
+anoyb_mod2 <- lmer(
+  SCL_reactivity ~ VF_ec * UCLA_totC * Anoy_c + (1 | PIDN),
+  data = val_vf_by_trial2 %>%
+    select(PIDN, SCL_reactivity, VF_ec, UCLA_totC, Anoy_c) %>%
+    na.omit()
+)
+
+summary(anoyb_mod2)
+
+scl_3way_slopes_anoyb <- emtrends(
+  anoyb_mod2,
+  specs = ~ UCLA_totC * Anoy_c,
+  var = "VF_ec",
+  pbkrtest.limit = 3613,
+  at = list(
+    UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd),
+    Anoyb_c = c(ab_mean - ab_sd, ab_mean, ab_mean + ab_sd)
+  )
+)
+
+summary(scl_3way_slopes_anoyb, infer = c(TRUE, TRUE))
+
+#loneliness x valence x intensity x annoyance on SCL for view
+
+ar_mean <- mean(val_vf_by_trial2$AnoyR_c, na.rm = TRUE)
+ar_sd   <- sd(val_vf_by_trial2$AnoyR_c, na.rm = TRUE)
+
+scl_4way_slopes_anoyr <- emtrends(
+  anoyr_mod,
+  specs = ~ UCLA_totC * Val_c * Int_c * AnoyR_c,
+  var = "VF_ec",
+  pbkrtest.limit = 3613,
+  at = list(
+    UCLA_totC = c(u_mean - u_sd, u_mean, u_mean + u_sd),
+    Val_c = c(v_mean - v_sd, v_mean, v_mean + v_sd),
+    Int_c = c(i_mean - i_sd, i_mean, i_mean + i_sd),
+    AnoyR_c = c(ar_mean - ar_sd, ar_mean, ar_mean + ar_sd)
+  )
+)
+
+summary(scl_4way_slopes_anoyr, infer = c(TRUE, TRUE))
+
+```
+
+
+
+
+
